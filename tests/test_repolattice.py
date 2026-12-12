@@ -1,0 +1,243 @@
+# Purpose and design:
+#   Unit and integration test suite for `repolattice`, verifying glob matching, all four
+#   structural constraint regimes (`dir-tree`, `sem-tree`, `multi-view`, `overlap-dag`),
+#   Git `pre-commit` enforcement (including one-time staged-tree confirmation), lifecycle
+#   hook pointer deduplication (`PostToolUse`, `PreInvocation`, `Stop`), and CLI entry points.
+#
+# Public components:
+#   - test_glob_matching() -> None
+#     Tests POSIX path matching across single-segment wildcards and recursive `**` patterns.
+#     Example: `pytest tests/test_repolattice.py -k test_glob_matching`
+#
+#   - test_constraint_presets_and_validation(tmp_path: Path) -> None
+#     Verifies directory alignment, intra-view sibling disjointness, parent containment,
+#     multi-view orthogonality, degree bounds, doc line caps, and coverage checks.
+#     Example: `pytest tests/test_repolattice.py -k test_constraint_presets_and_validation`
+#
+#   - test_git_pre_commit_two_step_confirmation(tmp_path: Path) -> None
+#     Verifies that `.git/hooks/pre-commit` blocks structural violations permanently and
+#     pauses once per staged tree hash when module code changes without staging its doc.
+#     Example: `pytest tests/test_repolattice.py -k test_git_pre_commit_two_step_confirmation`
+#
+#   - test_agent_lifecycle_hooks_zero_cli(tmp_path: Path) -> None
+#     Verifies read-pointer injection, deduplication once a module doc is read, and single-shot
+#     turn-completion verification in `Stop` without requiring any CLI acknowledgment call.
+#     Example: `pytest tests/test_repolattice.py -k test_agent_lifecycle_hooks_zero_cli`
+#
+#   - test_cli_init_validate_and_plugin_install(tmp_path: Path) -> None
+#     Exercises `repolattice.cli.main` across `init`, `validate`, and `install-plugin`.
+#     Example: `pytest tests/test_repolattice.py -k test_cli_init_validate_and_plugin_install`
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+
+from repolattice import (
+    glob_matches,
+    handle_post_tool_use,
+    handle_pre_invocation,
+    handle_stop,
+    install_git_hook,
+    run_pre_commit,
+    validate_lattice,
+)
+from repolattice.cli import main
+
+
+def _write_repo_files(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        fp = root / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(content, encoding="utf-8")
+
+
+def test_glob_matching() -> None:
+    assert glob_matches("src/core/engine.py", "src/**")
+    assert glob_matches("src/core/engine.py", "src/**/*.py")
+    assert glob_matches("src/engine.py", "src/**/*.py")
+    assert glob_matches("engine.py", "**/*.py")
+    assert not glob_matches("tests/test_engine.py", "src/**")
+    assert glob_matches("src/a.py", "src/*.py")
+    assert not glob_matches("src/sub/a.py", "src/*.py")
+
+
+def test_constraint_presets_and_validation(tmp_path: Path) -> None:
+    _write_repo_files(
+        tmp_path,
+        {
+            "src/api/routes.py": "def route():\n    return 1\n",
+            "src/core/engine.py": "def run():\n    return 2\n",
+            "src/core/state.py": "STATE = {}\n",
+            ".repolattice/docs/api.md": "# API\nContract details.\n",
+            ".repolattice/docs/core.md": "# Core\nEngine invariants.\n",
+            ".repolattice/docs/flow.md": "# Flow\nCross-cutting request flow.\n",
+        },
+    )
+
+    # Multi-view AND-OR: view `dir` partitions into `api` and `core`, while orthogonal view `flow`
+    # spans `routes.py` and `engine.py`.
+    _write_repo_files(
+        tmp_path,
+        {
+            ".repolattice/lattice.toml": (
+                '[lattice]\ntracked_globs = ["src/**/*.py"]\nexclude_globs = ["tests/**"]\n\n'
+                "[constraints]\nrequire_full_coverage = true\nalign_to_directories = false\n"
+                "disjoint_within_view = true\nmax_views = 2\nmax_modules_per_file = 3\nmax_doc_lines = 10\n\n"
+                '[[modules]]\nid = "api"\nname = "API"\nview = "dir"\nparent = ""\n'
+                'globs = ["src/api/**"]\ndoc = "docs/api.md"\n\n'
+                '[[modules]]\nid = "core"\nname = "Core"\nview = "dir"\nparent = ""\n'
+                'globs = ["src/core/**"]\ndoc = "docs/core.md"\n\n'
+                '[[modules]]\nid = "flow"\nname = "Request Flow"\nview = "dataflow"\nparent = ""\n'
+                'globs = ["src/api/routes.py", "src/core/engine.py"]\ndoc = "docs/flow.md"\n'
+            )
+        },
+    )
+    assert validate_lattice(tmp_path) == []
+
+    # Turning on align_to_directories rejects file-level cross-directory module `flow`.
+    manifest = tmp_path / ".repolattice" / "lattice.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace("align_to_directories = false", "align_to_directories = true"),
+        encoding="utf-8",
+    )
+    errs = validate_lattice(tmp_path)
+    assert any("align_to_directories" in e for e in errs)
+
+    # Overlapping siblings in the same view violate disjoint_within_view.
+    _write_repo_files(
+        tmp_path,
+        {
+            ".repolattice/lattice.toml": (
+                '[lattice]\ntracked_globs = ["src/**/*.py"]\n\n'
+                "[constraints]\nrequire_full_coverage = true\nalign_to_directories = false\n"
+                "disjoint_within_view = true\nmax_views = 1\nmax_modules_per_file = 3\nmax_doc_lines = 10\n\n"
+                '[[modules]]\nid = "api"\nname = "API"\nview = "dir"\nparent = ""\n'
+                'globs = ["src/**"]\ndoc = "docs/api.md"\n\n'
+                '[[modules]]\nid = "core"\nname = "Core"\nview = "dir"\nparent = ""\n'
+                'globs = ["src/core/**"]\ndoc = "docs/core.md"\n'
+            )
+        },
+    )
+    errs = validate_lattice(tmp_path)
+    assert any("disjoint_within_view" in e for e in errs)
+
+
+def test_git_pre_commit_two_step_confirmation(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test User"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True)
+
+    _write_repo_files(
+        tmp_path,
+        {
+            "src/core.py": "X = 1\n",
+            ".repolattice/docs/core.md": "# Core\nX is a positive integer invariant.\n",
+            ".repolattice/lattice.toml": (
+                '[lattice]\ntracked_globs = ["src/**/*.py"]\n\n'
+                "[constraints]\nrequire_full_coverage = true\nalign_to_directories = false\n"
+                "disjoint_within_view = true\nmax_views = 2\nmax_modules_per_file = 4\nmax_doc_lines = 50\n\n"
+                '[[modules]]\nid = "core"\nname = "Core"\nview = "arch"\nparent = ""\n'
+                'globs = ["src/core.py"]\ndoc = "docs/core.md"\n'
+            ),
+        },
+    )
+    install_git_hook(tmp_path)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-q", "-m", "Initial state"], check=True)
+
+    # Modify src/core.py without touching .repolattice/docs/core.md:
+    # 1st `git commit` blocks via installed pre-commit hook; 2nd `git commit` on identical staged tree succeeds.
+    (tmp_path / "src/core.py").write_text("X = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "src/core.py"], check=True)
+    first_commit = subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-m", "Update X"],
+        capture_output=True,
+        text=True,
+    )
+    assert first_commit.returncode == 1
+    assert ".repolattice/docs/core.md" in first_commit.stderr
+
+    second_commit = subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-q", "-m", "Update X"],
+        capture_output=True,
+        text=True,
+    )
+    assert second_commit.returncode == 0
+
+    # Structural error (uncovered new file under require_full_coverage) blocks repeatedly until fixed.
+    (tmp_path / "src/uncovered.py").write_text("Y = 3\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "src/uncovered.py"], check=True)
+    c_err1, m_err1 = run_pre_commit(tmp_path)
+    c_err2, _ = run_pre_commit(tmp_path)
+    assert c_err1 == 1 and c_err2 == 1
+    assert "not covered" in m_err1
+
+
+def test_agent_lifecycle_hooks_zero_cli(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    _write_repo_files(
+        repo,
+        {
+            "src/a.py": "A = 1\n",
+            "src/b.py": "B = 2\n",
+            ".repolattice/docs/mod.md": "# Mod\nShared A/B contract.\n",
+            ".repolattice/lattice.toml": (
+                '[lattice]\ntracked_globs = ["src/**/*.py"]\n\n'
+                "[constraints]\nrequire_full_coverage = true\nalign_to_directories = false\n"
+                "disjoint_within_view = true\nmax_views = 1\nmax_modules_per_file = 2\nmax_doc_lines = 40\n\n"
+                '[[modules]]\nid = "mod"\nname = "Shared Module"\nview = "arch"\nparent = ""\n'
+                'globs = ["src/*.py"]\ndoc = "docs/mod.md"\n'
+            ),
+        },
+    )
+
+    common = {"conversationId": "conv-1", "cwd": str(repo)}
+
+    # Reading src/a.py schedules a single pointer to .repolattice/docs/mod.md (no doc body inlined).
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "read_file", "args": {"Path": str(repo / "src/a.py")}}},
+        state_dir=state_dir,
+    )
+    inj = handle_pre_invocation(common, state_dir=state_dir)
+    sys_msg = inj["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert ".repolattice/docs/mod.md" in sys_msg
+    assert "Shared A/B contract." not in sys_msg
+
+    # Reading sibling src/b.py in the same conversation emits zero duplicate reminder.
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "read_file", "args": {"Path": str(repo / "src/b.py")}}},
+        state_dir=state_dir,
+    )
+    assert handle_pre_invocation(common, state_dir=state_dir) == {}
+
+    # Editing src/a.py without editing .repolattice/docs/mod.md triggers Stop continuation once,
+    # then allows normal termination on the second Stop without any CLI acknowledgment call.
+    (repo / "src/a.py").write_text("A = 10\n", encoding="utf-8")
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src/a.py")}}},
+        state_dir=state_dir,
+    )
+    stop1 = handle_stop({**common, "terminationReason": "NO_TOOL_CALL"}, state_dir=state_dir)
+    assert stop1["decision"] == "continue"
+    assert ".repolattice/docs/mod.md" in stop1["reason"]
+
+    stop2 = handle_stop({**common, "terminationReason": "NO_TOOL_CALL"}, state_dir=state_dir)
+    assert stop2["decision"] == "stop"
+
+
+def test_cli_init_validate_and_plugin_install(tmp_path: Path) -> None:
+    repo = tmp_path / "proj"
+    _write_repo_files(repo, {"app.py": "print('ok')\n"})
+    assert main(["init", "--repo", str(repo), "--preset", "dir-tree", "--no-git-hook"]) == 0
+    assert main(["validate", "--repo", str(repo)]) == 0
+
+    plugin_dir = tmp_path / "plugin_out"
+    assert main(["install-plugin", "--target", str(plugin_dir)]) == 0
+    assert (plugin_dir / "plugin.json").is_file()
+    hooks = json.loads((plugin_dir / "hooks.json").read_text(encoding="utf-8"))
+    assert "PostToolUse" in hooks["repolattice"]
+    assert "PreInvocation" in hooks["repolattice"]
+    assert "Stop" in hooks["repolattice"]

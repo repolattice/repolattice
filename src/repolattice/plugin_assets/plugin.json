@@ -1,0 +1,12 @@
+{
+  "name": "repolattice",
+  "version": "0.1.0",
+  "description": "Hierarchical and multi-view module documentation synchronization via lifecycle and Git hooks.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "RepoLattice",
+    "url": "https://github.com/repolattice"
+  },
+  "homepage": "https://github.com/repolattice/repolattice",
+  "repository": "https://github.com/repolattice/repolattice"
+}
