@@ -74,6 +74,7 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import re
+import subprocess
 import tomllib
 
 PRESETS: dict[str, dict[str, bool | int]] = {
@@ -244,6 +245,25 @@ def load_lattice(repo_root: Path) -> LatticeConfig:
 def list_tracked_files(config: LatticeConfig) -> list[str]:
     matched: list[str] = []
     root = config.repo_root
+    if (root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for raw in proc.stdout.split(b"\x00"):
+                if not raw:
+                    continue
+                rel = raw.decode("utf-8", errors="replace").replace("\\", "/")
+                if rel.startswith((".git/", ".repolattice/")):
+                    continue
+                if any(glob_matches(rel, pat) for pat in config.tracked_globs):
+                    if not any(glob_matches(rel, ex) for ex in config.exclude_globs):
+                        matched.append(rel)
+            matched.sort()
+            return matched
+
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             d for d in dirnames

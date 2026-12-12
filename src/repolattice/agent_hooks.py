@@ -462,14 +462,14 @@ def install_plugin(target_dir: Path, python_executable: str | None = None) -> Pa
             "PostToolUse": [
                 {
                     "matcher": "",
-                    "hooks": [{"type": "command", "command": f"{cmd_prefix} post-tool", "timeout": 10}],
+                    "hooks": [{"type": "command", "command": f"{cmd_prefix} post-tool", "timeout": 30}],
                 }
             ],
             "PreInvocation": [
-                {"type": "command", "command": f"{cmd_prefix} pre-invocation", "timeout": 10}
+                {"type": "command", "command": f"{cmd_prefix} pre-invocation", "timeout": 30}
             ],
             "Stop": [
-                {"type": "command", "command": f"{cmd_prefix} stop", "timeout": 10}
+                {"type": "command", "command": f"{cmd_prefix} stop", "timeout": 30}
             ],
         }
     }
