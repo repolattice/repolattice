@@ -12,6 +12,21 @@
 #     for any affected module whose documentation was not updated during the turn.
 #
 # Public components:
+#   - READ_TOOLS: `set[str]`
+#     Tool names treated as read or search operations (`"read_file"`, `"view_file"`,
+#     `"view_file_outline"`, `"view_code_item"`, `"grep_search"`, `"find_by_name"`,
+#     `"list_dir"`, `"run_command"`).
+#     Example: `"run_command" in READ_TOOLS`
+#
+#   - WRITE_TOOLS: `set[str]`
+#     Tool names treated as file-modification operations (`"edit_file"`, `"write_file"`,
+#     `"replace_file_content"`, `"multi_replace_file_content"`).
+#     Example: `"edit_file" in WRITE_TOOLS`
+#
+#   - PATH_KEYS: `tuple[str, ...]`
+#     Structured tool-argument keys inspected for target file or directory paths.
+#     Example: `for k in PATH_KEYS: ...`
+#
 #   - handle_post_tool_use(payload: dict, state_dir: Path | None = None) -> dict
 #     Processes a `PostToolUse` JSON payload, updates per-conversation read/edit tracking state
 #     for repositories containing `.repolattice/lattice.toml`, and returns `{}`.
@@ -32,7 +47,7 @@
 #   - install_plugin(target_dir: Path, python_executable: str | None = None) -> Path
 #     Copies the bundled RepoLattice plugin manifest, lifecycle `hooks.json` (wired to
 #     `python_executable`), and initialization `SKILL.md` into `target_dir`.
-#     Example: `install_plugin(Path.home() / ".gemini/config/plugins/repolattice")`
+#     Example: `install_plugin(Path(".agents/plugins/repolattice"))`
 
 from __future__ import annotations
 
@@ -40,15 +55,33 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 
-from repolattice.schema import find_repo_root, load_lattice, resolve_modules, validate_lattice
+from repolattice.schema import (
+    LatticeConfig,
+    ModuleSpec,
+    find_repo_root,
+    glob_matches,
+    load_lattice,
+    resolve_modules,
+    validate_lattice,
+)
 
-READ_TOOLS = {"read_file", "view_file", "view_file_outline", "view_code_item", "grep_search"}
+READ_TOOLS = {
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "run_command",
+}
 WRITE_TOOLS = {"edit_file", "write_file", "replace_file_content", "multi_replace_file_content"}
-PATH_KEYS = ("Path", "path", "file_path", "TargetFile", "SearchPath", "DirectoryPath")
+PATH_KEYS = ("Path", "path", "file_path", "TargetFile", "SearchPath", "SearchDirectory", "DirectoryPath")
 
 
 def _resolve_workspace_root(payload: dict) -> Path | None:
@@ -121,7 +154,7 @@ def _save_state(path: Path, state: dict) -> None:
     path.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
-def _extract_rel_paths(args: dict, repo_root: Path) -> list[str]:
+def _extract_targets(args: dict, repo_root: Path, tool_name: str) -> tuple[list[str], list[str]]:
     raw_paths: list[str] = []
     for key in PATH_KEYS:
         val = args.get(key)
@@ -132,14 +165,85 @@ def _extract_rel_paths(args: dict, repo_root: Path) -> list[str]:
         if isinstance(val, list):
             raw_paths.extend(str(x).strip() for x in val if isinstance(x, str) and x.strip())
 
-    rels: list[str] = []
+    if tool_name == "run_command":
+        cmd = args.get("CommandLine") or args.get("command") or ""
+        if isinstance(cmd, str) and cmd.strip():
+            try:
+                tokens = shlex.split(cmd)
+            except ValueError:
+                tokens = cmd.split()
+            for tok in tokens:
+                cleaned = tok.strip("\"'();,&|")
+                if not cleaned or cleaned.startswith("-"):
+                    continue
+                if ":" in cleaned and not Path(cleaned).exists():
+                    cleaned = cleaned.split(":", 1)[0]
+                if "/" in cleaned or cleaned.endswith((".py", ".rs", ".ts", ".js", ".md", ".toml")):
+                    raw_paths.append(cleaned)
+
+    rel_files: list[str] = []
+    rel_dirs: list[str] = []
     for raw in raw_paths:
         p = Path(raw)
         resolved = p.resolve() if p.is_absolute() else (repo_root / p).resolve()
         if resolved == repo_root or repo_root in resolved.parents:
             if resolved.is_file():
-                rels.append(resolved.relative_to(repo_root).as_posix())
-    return rels
+                rel = resolved.relative_to(repo_root).as_posix()
+                if rel not in rel_files:
+                    rel_files.append(rel)
+            elif resolved.is_dir() and resolved != repo_root:
+                rel_d = resolved.relative_to(repo_root).as_posix()
+                if rel_d not in rel_dirs:
+                    rel_dirs.append(rel_d)
+    return rel_files, rel_dirs
+
+
+def _with_ancestors(mods: list[ModuleSpec], mod_map: dict[str, ModuleSpec]) -> list[ModuleSpec]:
+    ordered: list[ModuleSpec] = []
+    seen: set[str] = set()
+    for mod in mods:
+        chain: list[ModuleSpec] = []
+        cur: ModuleSpec | None = mod
+        while cur is not None and cur.id not in seen:
+            chain.append(cur)
+            cur = mod_map.get(cur.parent) if cur.parent else None
+        for item in reversed(chain):
+            if item.id not in seen:
+                seen.add(item.id)
+                ordered.append(item)
+    return ordered
+
+
+def _resolve_directory_modules(cfg: LatticeConfig, rel_dir: str) -> list[ModuleSpec]:
+    sample_files: list[str] = []
+    target_dir = cfg.repo_root / rel_dir
+    for dirpath, dirnames, filenames in os.walk(target_dir):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in {".git", ".repolattice", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules"}
+        ]
+        for fname in filenames:
+            rel = (Path(dirpath) / fname).relative_to(cfg.repo_root).as_posix()
+            if any(glob_matches(rel, pat) for pat in cfg.tracked_globs):
+                if not any(glob_matches(rel, ex) for ex in cfg.exclude_globs):
+                    sample_files.append(rel)
+                    if len(sample_files) >= 48:
+                        break
+        if len(sample_files) >= 48:
+            break
+    if not sample_files:
+        return []
+    _, by_file = resolve_modules(cfg, sample_files)
+    found: list[ModuleSpec] = []
+    seen: set[str] = set()
+    for f in sample_files:
+        for mod in by_file.get(f, []):
+            if mod.id not in seen:
+                seen.add(mod.id)
+                found.append(mod)
+    if len(found) > cfg.constraints.max_modules_per_file + 2:
+        return []
+    return found
 
 
 def _files_content_sig(repo_root: Path, rel_paths: list[str]) -> str:
@@ -169,8 +273,8 @@ def handle_post_tool_use(payload: dict, state_dir: Path | None = None) -> dict:
 
     sfile = _state_file(payload, state_dir)
     state = _load_state(sfile, repo_root)
-    rel_paths = _extract_rel_paths(args, repo_root)
-    if not rel_paths:
+    rel_paths, rel_dirs = _extract_targets(args, repo_root, tool_name)
+    if not rel_paths and not rel_dirs:
         _save_state(sfile, state)
         return {}
 
@@ -179,6 +283,7 @@ def handle_post_tool_use(payload: dict, state_dir: Path | None = None) -> dict:
     except Exception:
         return {}
 
+    mod_map = {m.id: m for m in cfg.modules}
     doc_paths = {m.doc_rel_path(): m for m in cfg.modules}
     read_docs = set(state["read_docs"])
     notified_docs = set(state["notified_docs"])
@@ -187,7 +292,7 @@ def handle_post_tool_use(payload: dict, state_dir: Path | None = None) -> dict:
     edited_files = set(state["edited_files"])
     edited_docs = set(state["edited_docs"])
 
-    source_Touches: list[str] = []
+    source_touches: list[str] = []
     for rel in rel_paths:
         if rel in doc_paths:
             read_docs.add(rel)
@@ -195,18 +300,25 @@ def handle_post_tool_use(payload: dict, state_dir: Path | None = None) -> dict:
             if tool_name in WRITE_TOOLS:
                 edited_docs.add(rel)
         elif not rel.startswith(".repolattice/"):
-            source_Touches.append(rel)
+            source_touches.append(rel)
             if tool_name in WRITE_TOOLS:
                 edited_files.add(rel)
 
-    if source_Touches and tool_name in (READ_TOOLS | WRITE_TOOLS):
-        _, by_file = resolve_modules(cfg, source_Touches)
-        for rel in source_Touches:
-            for mod in by_file.get(rel, []):
-                dpath = mod.doc_rel_path()
-                if dpath not in read_docs and dpath not in notified_docs and dpath not in pending_ids:
-                    pending_docs.append({"id": mod.id, "name": mod.name, "doc": dpath})
-                    pending_ids.add(dpath)
+    matched_mods: list[ModuleSpec] = []
+    if source_touches and tool_name in (READ_TOOLS | WRITE_TOOLS):
+        _, by_file = resolve_modules(cfg, source_touches)
+        for rel in source_touches:
+            matched_mods.extend(by_file.get(rel, []))
+    if rel_dirs and tool_name in READ_TOOLS:
+        for rel_d in rel_dirs:
+            if not rel_d.startswith(".repolattice"):
+                matched_mods.extend(_resolve_directory_modules(cfg, rel_d))
+
+    for mod in _with_ancestors(matched_mods, mod_map):
+        dpath = mod.doc_rel_path()
+        if dpath not in read_docs and dpath not in notified_docs and dpath not in pending_ids:
+            pending_docs.append({"id": mod.id, "name": mod.name, "doc": dpath})
+            pending_ids.add(dpath)
 
     state["read_docs"] = sorted(read_docs)
     state["notified_docs"] = sorted(notified_docs)

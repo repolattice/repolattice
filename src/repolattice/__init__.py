@@ -5,7 +5,7 @@
 #
 # Public components:
 #   - __version__: `str`
-#     Package semantic version string (`"0.1.0"`).
+#     Package semantic version string (`"0.1.1"`).
 #     Example: `import repolattice; print(repolattice.__version__)`
 #
 #   - Constraints, LatticeConfig, ModuleSpec, PRESETS, find_repo_root, glob_matches,
@@ -20,7 +20,7 @@
 #
 #   - handle_post_tool_use, handle_pre_invocation, handle_stop, install_plugin:
 #     Re-exported from `repolattice.agent_hooks` for plugin lifecycle hooks.
-#     Example: `repolattice.install_plugin(Path.home() / ".gemini/config/plugins/repolattice")`
+#     Example: `repolattice.install_plugin(Path(".agents/plugins/repolattice"))`
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ from repolattice.schema import (
     validate_lattice,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "__version__",

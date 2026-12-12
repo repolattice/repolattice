@@ -27,6 +27,12 @@
 #   - test_cli_init_validate_and_plugin_install(tmp_path: Path) -> None
 #     Exercises `repolattice.cli.main` across `init`, `validate`, and `install-plugin`.
 #     Example: `pytest tests/test_repolattice.py -k test_cli_init_validate_and_plugin_install`
+#
+#   - test_shell_and_directory_search_pointer_extraction(tmp_path: Path) -> None
+#     Verifies that directory search calls (`grep_search`) and shell read commands
+#     (`run_command`) resolve unread module documentation paths, and reading a module doc via
+#     shell marks it read.
+#     Example: `pytest tests/test_repolattice.py -k test_shell_and_directory_search_pointer_extraction`
 
 from __future__ import annotations
 
@@ -241,3 +247,47 @@ def test_cli_init_validate_and_plugin_install(tmp_path: Path) -> None:
     assert "PostToolUse" in hooks["repolattice"]
     assert "PreInvocation" in hooks["repolattice"]
     assert "Stop" in hooks["repolattice"]
+
+
+def test_shell_and_directory_search_pointer_extraction(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    _write_repo_files(
+        repo,
+        {
+            "pkg/sub/worker.py": "W = 1\n",
+            "pkg/other/util.py": "U = 2\n",
+            ".repolattice/docs/sub.md": "# Sub\nWorker invariants.\n",
+            ".repolattice/docs/other.md": "# Other\nUtility invariants.\n",
+            ".repolattice/lattice.toml": (
+                '[lattice]\ntracked_globs = ["pkg/**/*.py"]\n\n'
+                "[constraints]\nrequire_full_coverage = true\nalign_to_directories = true\n"
+                "disjoint_within_view = true\nmax_views = 1\nmax_modules_per_file = 3\nmax_doc_lines = 40\n\n"
+                '[[modules]]\nid = "sub"\nname = "Submodule"\nview = "dir"\nparent = ""\n'
+                'globs = ["pkg/sub/**"]\ndoc = "docs/sub.md"\n\n'
+                '[[modules]]\nid = "other"\nname = "Other"\nview = "dir"\nparent = ""\n'
+                'globs = ["pkg/other/**"]\ndoc = "docs/other.md"\n'
+            ),
+        },
+    )
+    common = {"conversationId": "conv-shell", "cwd": str(repo)}
+
+    # Directory grep_search surfaces .repolattice/docs/sub.md
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "grep_search", "args": {"SearchPath": "pkg/sub", "Query": "W"}}},
+        state_dir=state_dir,
+    )
+    inj = handle_pre_invocation(common, state_dir=state_dir)
+    assert ".repolattice/docs/sub.md" in inj["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Shell command inspecting pkg/other/util.py surfaces .repolattice/docs/other.md
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "run_command", "args": {"CommandLine": "sed -n '1,20p' pkg/other/util.py"}}},
+        state_dir=state_dir,
+    )
+    # Reading .repolattice/docs/other.md via cat before PreInvocation clears pending notification!
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "run_command", "args": {"CommandLine": "cat .repolattice/docs/other.md"}}},
+        state_dir=state_dir,
+    )
+    assert handle_pre_invocation(common, state_dir=state_dir) == {}

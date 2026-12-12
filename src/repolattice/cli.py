@@ -112,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plug.add_argument(
         "--target",
         type=Path,
-        default=Path.home() / ".gemini" / "config" / "plugins" / "repolattice",
+        default=Path(".agents") / "plugins" / "repolattice",
         help="Destination plugin directory",
     )
 
