@@ -33,6 +33,11 @@
 #     (`run_command`) resolve unread module documentation paths, and reading a module doc via
 #     shell marks it read.
 #     Example: `pytest tests/test_repolattice.py -k test_shell_and_directory_search_pointer_extraction`
+#
+#   - test_sync_on_write_false_skips_stop_and_pre_commit(tmp_path: Path) -> None
+#     Verifies that overview modules with `sync_on_write = false` still emit read pointers
+#     (after specific leaf modules) while never triggering `Stop` or Git `pre-commit` write checks.
+#     Example: `pytest tests/test_repolattice.py -k test_sync_on_write_false_skips_stop_and_pre_commit`
 
 from __future__ import annotations
 
@@ -291,3 +296,58 @@ def test_shell_and_directory_search_pointer_extraction(tmp_path: Path) -> None:
         state_dir=state_dir,
     )
     assert handle_pre_invocation(common, state_dir=state_dir) == {}
+
+
+def test_sync_on_write_false_skips_stop_and_pre_commit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    _write_repo_files(
+        repo,
+        {
+            "src/sub/mod.py": "VAL = 1\n",
+            ".repolattice/docs/root.md": "# Root Overview\nHigh-level architecture.\n",
+            ".repolattice/docs/sub.md": "# Sub Contract\nLeaf invariant.\n",
+            ".repolattice/lattice.toml": (
+                '[lattice]\ntracked_globs = ["src/**/*.py"]\n\n'
+                "[constraints]\nrequire_full_coverage = true\nalign_to_directories = false\n"
+                "disjoint_within_view = true\nmax_views = 2\nmax_modules_per_file = 4\nmax_doc_lines = 40\n\n"
+                '[[modules]]\nid = "root"\nname = "Root Overview"\nview = "arch"\nparent = ""\n'
+                'globs = ["src/**/*.py"]\ndoc = "docs/root.md"\nsync_on_write = false\n\n'
+                '[[modules]]\nid = "sub"\nname = "Sub Contract"\nview = "arch"\nparent = "root"\n'
+                'globs = ["src/sub/**"]\ndoc = "docs/sub.md"\nsync_on_write = true\n'
+            ),
+        },
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "Init"], check=True)
+
+    common = {"conversationId": "conv-sync-opt", "cwd": str(repo)}
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "read_file", "args": {"Path": str(repo / "src/sub/mod.py")}}},
+        state_dir=state_dir,
+    )
+    inj = handle_pre_invocation(common, state_dir=state_dir)
+    sys_msg = inj["injectSteps"][0]["systemMessage"]["systemMessage"]
+    # Leaf card must appear before broad root overview card.
+    assert sys_msg.index(".repolattice/docs/sub.md") < sys_msg.index(".repolattice/docs/root.md")
+
+    # Editing src/sub/mod.py and updating docs/sub.md (without touching root.md) passes both Stop and pre-commit.
+    (repo / "src/sub/mod.py").write_text("VAL = 2\n", encoding="utf-8")
+    (repo / ".repolattice/docs/sub.md").write_text("# Sub Contract\nLeaf invariant v2.\n", encoding="utf-8")
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src/sub/mod.py")}}},
+        state_dir=state_dir,
+    )
+    handle_post_tool_use(
+        {**common, "toolCall": {"name": "edit_file", "args": {"Path": str(repo / ".repolattice/docs/sub.md")}}},
+        state_dir=state_dir,
+    )
+    stop_res = handle_stop({**common, "terminationReason": "NO_TOOL_CALL"}, state_dir=state_dir)
+    assert stop_res["decision"] == "stop"
+
+    subprocess.run(["git", "-C", str(repo), "add", "src/sub/mod.py", ".repolattice/docs/sub.md"], check=True)
+    code, msg = run_pre_commit(repo)
+    assert code == 0, msg

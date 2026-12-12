@@ -114,25 +114,35 @@ def _state_file(payload: dict, state_dir: Path | None) -> Path:
     return base / f"{safe_id}.json"
 
 
-def _git_dirty_files(repo_root: Path) -> set[str]:
+def _git_dirty_status(repo_root: Path) -> tuple[set[str], set[str]]:
     git_dir = repo_root / ".git"
     if not git_dir.exists():
-        return set()
+        return set(), set()
     proc = subprocess.run(
         ["git", "-C", str(repo_root), "status", "--porcelain", "-uall"],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
-        return set()
-    out: set[str] = set()
+        return set(), set()
+    all_dirty: set[str] = set()
+    structural_changes: set[str] = set()
     for line in proc.stdout.splitlines():
         if len(line) > 3:
+            code = line[:2]
             entry = line[3:].strip()
             if " -> " in entry:
                 entry = entry.split(" -> ", 1)[1].strip()
-            out.add(entry.strip('"').replace("\\", "/"))
-    return out
+            rel = entry.strip('"').replace("\\", "/")
+            all_dirty.add(rel)
+            if any(ch in code for ch in ("?", "A", "D", "R")):
+                structural_changes.add(rel)
+    return all_dirty, structural_changes
+
+
+def _git_dirty_files(repo_root: Path) -> set[str]:
+    dirty, _ = _git_dirty_status(repo_root)
+    return dirty
 
 
 def _load_state(path: Path, repo_root: Path) -> dict:
@@ -199,19 +209,32 @@ def _extract_targets(args: dict, repo_root: Path, tool_name: str) -> tuple[list[
 
 
 def _with_ancestors(mods: list[ModuleSpec], mod_map: dict[str, ModuleSpec]) -> list[ModuleSpec]:
-    ordered: list[ModuleSpec] = []
+    parent_ids: set[str] = set()
+    for mod in mods:
+        cur = mod_map.get(mod.parent) if mod.parent else None
+        while cur is not None:
+            parent_ids.add(cur.id)
+            cur = mod_map.get(cur.parent) if cur.parent else None
+
+    primary: list[ModuleSpec] = []
+    deferred: list[ModuleSpec] = []
     seen: set[str] = set()
     for mod in mods:
-        chain: list[ModuleSpec] = []
-        cur: ModuleSpec | None = mod
-        while cur is not None and cur.id not in seen:
-            chain.append(cur)
+        if mod.id in seen:
+            continue
+        seen.add(mod.id)
+        if mod.id in parent_ids or not mod.sync_on_write:
+            deferred.append(mod)
+        else:
+            primary.append(mod)
+    for mod in mods:
+        cur = mod_map.get(mod.parent) if mod.parent else None
+        while cur is not None:
+            if cur.id not in seen:
+                seen.add(cur.id)
+                deferred.append(cur)
             cur = mod_map.get(cur.parent) if cur.parent else None
-        for item in reversed(chain):
-            if item.id not in seen:
-                seen.add(item.id)
-                ordered.append(item)
-    return ordered
+    return primary + deferred
 
 
 def _resolve_directory_modules(cfg: LatticeConfig, rel_dir: str) -> list[ModuleSpec]:
@@ -379,7 +402,9 @@ def handle_stop(payload: dict, state_dir: Path | None = None) -> dict:
     state = _load_state(sfile, repo_root)
 
     baseline_dirty = set(state.get("baseline_dirty") or [])
-    current_dirty = _git_dirty_files(repo_root) - baseline_dirty
+    all_dirty, structural_dirty = _git_dirty_status(repo_root)
+    current_dirty = all_dirty - baseline_dirty
+    new_structural = structural_dirty - baseline_dirty
     session_edits = sorted(
         f for f in (set(state.get("edited_files") or []) | current_dirty)
         if not f.startswith(".repolattice/")
@@ -391,21 +416,22 @@ def handle_stop(payload: dict, state_dir: Path | None = None) -> dict:
     if not session_edits and not session_doc_edits:
         return {"decision": "stop"}
 
-    errors = validate_lattice(repo_root)
-    if errors:
-        err_text = "; ".join(errors[:3])
-        err_sig = hashlib.sha256(err_text.encode("utf-8")).hexdigest()[:16]
-        if state.get("last_violation_sig") != err_sig:
-            state["last_violation_sig"] = err_sig
-            _save_state(sfile, state)
-            return {
-                "decision": "continue",
-                "reason": (
-                    f"[repolattice] Module structure constraint check failed: {err_text} "
-                    "Please update .repolattice/lattice.toml or the affected module doc file."
-                ),
-            }
-        return {"decision": "stop"}
+    if session_doc_edits or new_structural:
+        errors = validate_lattice(repo_root)
+        if errors:
+            err_text = "; ".join(errors[:3])
+            err_sig = hashlib.sha256(err_text.encode("utf-8")).hexdigest()[:16]
+            if state.get("last_violation_sig") != err_sig:
+                state["last_violation_sig"] = err_sig
+                _save_state(sfile, state)
+                return {
+                    "decision": "continue",
+                    "reason": (
+                        f"[repolattice] Module structure constraint check failed: {err_text} "
+                        "Please update .repolattice/lattice.toml or the affected module doc file."
+                    ),
+                }
+            return {"decision": "stop"}
 
     if not session_edits:
         return {"decision": "stop"}
@@ -416,6 +442,8 @@ def handle_stop(payload: dict, state_dir: Path | None = None) -> dict:
     mod_lookup = {m.id: m for m in cfg.modules}
     for f in session_edits:
         for mod in by_file.get(f, []):
+            if not mod.sync_on_write:
+                continue
             mod_touched_files.setdefault(mod.id, []).append(f)
 
     prompted_sigs: dict[str, str] = dict(state.get("prompted_stop_sigs") or {})

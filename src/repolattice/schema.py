@@ -20,7 +20,7 @@
 #
 #   - ModuleSpec: `@dataclass(frozen=True)`
 #     Fields: `id: str`, `name: str`, `view: str`, `parent: str`,
-#     `globs: tuple[str, ...]`, `doc: str`.
+#     `globs: tuple[str, ...]`, `doc: str`, `sync_on_write: bool = True`.
 #     Public method `doc_rel_path(self) -> str`: returns the repository-relative POSIX path
 #     `".repolattice/" + self.doc` for the module's documentation card.
 #     Example: `m = ModuleSpec("core", "Core", "arch", "", ("src/core/**",), "docs/core.md"); m.doc_rel_path()`
@@ -131,6 +131,7 @@ class ModuleSpec:
     parent: str
     globs: tuple[str, ...]
     doc: str
+    sync_on_write: bool = True
 
     def doc_rel_path(self) -> str:
         clean = self.doc.lstrip("/")
@@ -228,6 +229,7 @@ def load_lattice(repo_root: Path) -> LatticeConfig:
                 parent=str(entry.get("parent", "")).strip(),
                 globs=tuple(str(g).strip() for g in globs_raw if str(g).strip()),
                 doc=str(entry.get("doc", f"docs/{mod_id}.md")).strip(),
+                sync_on_write=bool(entry.get("sync_on_write", True)),
             )
         )
 

@@ -117,6 +117,8 @@ def run_pre_commit(repo_root: Path) -> tuple[int, str]:
     unstaged_docs: dict[str, str] = {}
     for f in candidate_files:
         for mod in by_file.get(f, []):
+            if not mod.sync_on_write:
+                continue
             doc_rel = mod.doc_rel_path()
             if doc_rel not in staged:
                 unstaged_docs[mod.id] = f"{doc_rel} ({mod.name})"

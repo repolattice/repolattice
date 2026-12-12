@@ -5,7 +5,7 @@
 #
 # Public components:
 #   - __version__: `str`
-#     Package semantic version string (`"0.1.2"`).
+#     Package semantic version string (`"0.1.3"`).
 #     Example: `import repolattice; print(repolattice.__version__)`
 #
 #   - Constraints, LatticeConfig, ModuleSpec, PRESETS, find_repo_root, glob_matches,
@@ -49,7 +49,7 @@ from repolattice.schema import (
     validate_lattice,
 )
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 __all__ = [
     "__version__",
