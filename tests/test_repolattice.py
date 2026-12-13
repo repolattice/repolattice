@@ -38,6 +38,11 @@
 #     Verifies that overview modules with `sync_on_write = false` still emit read pointers
 #     (after specific leaf modules) while never triggering `Stop` or Git `pre-commit` write checks.
 #     Example: `pytest tests/test_repolattice.py -k test_sync_on_write_false_skips_stop_and_pre_commit`
+#
+#   - test_bootstrap_static_mines_boundaries_lockstep_and_guards(tmp_path: Path) -> None
+#     Verifies that `repolattice bootstrap` discovers one-way import boundaries, cross-directory
+#     lockstep function pairs, and policy guardrail test files while producing a valid manifest.
+#     Example: `pytest tests/test_repolattice.py -k test_bootstrap_static_mines_boundaries_lockstep_and_guards`
 
 from __future__ import annotations
 
@@ -351,3 +356,44 @@ def test_sync_on_write_false_skips_stop_and_pre_commit(tmp_path: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "add", "src/sub/mod.py", ".repolattice/docs/sub.md"], check=True)
     code, msg = run_pre_commit(repo)
     assert code == 0, msg
+
+
+def test_bootstrap_static_mines_boundaries_lockstep_and_guards(tmp_path: Path) -> None:
+    repo = tmp_path / "sample_repo"
+    shared_body = (
+        "def bind_hook_params(fn, flow, flow_run, state):\n"
+        "    allowed = {'flow', 'flow_run', 'run', 'state'}\n"
+        "    if 'flow_run' in allowed and 'run' in allowed:\n"
+        "        mode = 'strict'\n"
+        "    else:\n"
+        "        mode = 'fallback'\n"
+        "    out = {}\n"
+        "    out['flow'] = flow\n"
+        "    out['flow_run'] = flow_run\n"
+        "    out['state'] = state\n"
+        "    out['mode'] = mode\n"
+        "    out['label'] = 'hook_binding'\n"
+        "    return out\n"
+    )
+    _write_repo_files(
+        repo,
+        {
+            "pyproject.toml": '[tool.pytest.ini_options]\nfilterwarnings = ["error"]\n',
+            "src/demo/core/engine.py": shared_body,
+            "src/demo/runner/bootstrap.py": (
+                "from demo.core.engine import bind_hook_params\n\n"
+                + shared_body.replace("def bind_hook_params", "def _runner_hook_params")
+            ),
+            "tests/test_policy_ratchet.py": (
+                '"""Enforces one-way layering and lockstep hook parity."""\n'
+                "import demo.core.engine\n"
+            ),
+        },
+    )
+    assert main(["bootstrap", "--repo", str(repo), "--preset", "multi-view", "--no-git-hook"]) == 0
+    assert validate_lattice(repo) == []
+    inv_doc = (repo / ".repolattice/docs/static_invariants.md").read_text(encoding="utf-8")
+    assert "demo.core" in inv_doc and "demo.runner" in inv_doc
+    assert "bind_hook_params" in inv_doc and "_runner_hook_params" in inv_doc
+    assert "tests/test_policy_ratchet.py" in inv_doc
+    assert "filterwarnings" in inv_doc

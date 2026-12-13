@@ -20,6 +20,9 @@ repolattice install-plugin
 
 # Initialize .repolattice/ and .git/hooks/pre-commit in a repository:
 repolattice init --preset multi-view
+
+# Or auto-bootstrap a validated multi-view lattice via zero-inference static analysis:
+repolattice bootstrap --preset multi-view
 ```
 
 ## Manifest Layout (`.repolattice/lattice.toml`)

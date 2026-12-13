@@ -13,8 +13,8 @@
 #     Example: `manifest = init_repository(Path("/repo"), preset="multi-view")`
 #
 #   - build_parser() -> argparse.ArgumentParser
-#     Constructs the argument parser for the `repolattice` executable (`init`, `validate`,
-#     `install-plugin`, `install-git-hook`, `hook`).
+#     Constructs the argument parser for the `repolattice` executable (`init`, `bootstrap`,
+#     `validate`, `install-plugin`, `install-git-hook`, `hook`).
 #     Example: `args = build_parser().parse_args(["validate"])`
 #
 #   - main(argv: list[str] | None = None) -> int
@@ -36,6 +36,7 @@ from repolattice.agent_hooks import (
     handle_stop,
     install_plugin,
 )
+from repolattice.bootstrap import bootstrap_static
 from repolattice.git_hook import install_git_hook, run_pre_commit
 from repolattice.schema import PRESETS, validate_lattice
 
@@ -102,6 +103,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--preset", choices=sorted(PRESETS), default="multi-view")
     p_init.add_argument("--no-git-hook", action="store_true", help="Skip installing .git/hooks/pre-commit")
 
+    p_boot = sub.add_parser("bootstrap", help="Zero-inference static analysis to initialize .repolattice/")
+    p_boot.add_argument("--repo", type=Path, default=Path.cwd(), help="Target repository root")
+    p_boot.add_argument("--src-dir", type=str, default=None, help="Optional relative source root (e.g. src/pkg)")
+    p_boot.add_argument("--preset", choices=sorted(PRESETS), default="multi-view")
+    p_boot.add_argument("--max-subsystems", type=int, default=24)
+    p_boot.add_argument("--overwrite", action="store_true", help="Overwrite existing .repolattice/lattice.toml")
+    p_boot.add_argument("--no-git-hook", action="store_true", help="Skip installing .git/hooks/pre-commit")
+
     p_val = sub.add_parser("validate", help="Validate .repolattice/lattice.toml and module docs")
     p_val.add_argument("--repo", type=Path, default=Path.cwd(), help="Target repository root")
 
@@ -134,6 +143,18 @@ def main(argv: list[str] | None = None) -> int:
             install_git=not args.no_git_hook,
         )
         print(f"Initialized {manifest}")
+        return 0
+
+    if args.command == "bootstrap":
+        manifest = bootstrap_static(
+            args.repo,
+            src_dir=args.src_dir,
+            preset=args.preset,
+            install_git=not args.no_git_hook,
+            max_subsystems=args.max_subsystems,
+            overwrite=args.overwrite,
+        )
+        print(f"Bootstrapped {manifest}")
         return 0
 
     if args.command == "validate":
